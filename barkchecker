@@ -163,11 +163,13 @@ fetch() {
 update_all() {
     local branch=main version dbver update_program=0 update_db=0
     local -a elevate=()
-    case $PROGRAM_PATH in
-        "$HOME/.local/bin/barkchecker") ;;
-        /usr/local/bin/barkchecker) if (( EUID != 0 )); then elevate=(sudo); fi ;;
-        *) fail 'Update the source checkout with git pull.' 'Для обновления исходников используйте git pull.'; return 2 ;;
-    esac
+    # PROGRAM_PATH is canonical. HOME can contain symlinks or ".." components.
+    if [[ $PROGRAM_PATH == /usr/local/bin/barkchecker ]]; then
+        if (( EUID != 0 )); then elevate=(sudo); fi
+    elif [[ ${PROGRAM_PATH##*/} != barkchecker || ! $PROGRAM_DIR -ef $HOME/.local/bin ]]; then
+        fail 'Update the source checkout with git pull.' 'Для обновления исходников используйте git pull.'
+        return 2
+    fi
     make_workspace || return 2
     if [[ $channel == beta ]]; then branch=beta; fi
     if ! fetch version.txt "$workdir/version"; then

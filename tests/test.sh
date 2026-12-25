@@ -165,6 +165,10 @@ check 0 --beta
 check 0 --update
 has 'Trying stable'
 grep -q 'CHANNEL="stable"' "$config/settings.conf" || fail 'Fallback not saved'
+HOME="$temp/home/../home" check 0 --update
+has 'Up to date'
+run 2 bash "$root/barkchecker" --update
+has 'git pull'
 check 0 'cases/one file.sh'
 printf 'incomplete\n' > "$config/db/sh.db"
 check 2 --dbver
