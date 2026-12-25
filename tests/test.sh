@@ -166,6 +166,10 @@ check 0 --update
 has 'Trying stable'
 grep -q 'CHANNEL="stable"' "$config/settings.conf" || fail 'Fallback not saved'
 check 0 'cases/one file.sh'
+printf 'incomplete\n' > "$config/db/sh.db"
+check 2 --dbver
+check 0 --update
+check 0 'cases/one file.sh'
 printf '9.9.9\n' > "$MIRROR/version.txt"
 check 2 --update
 check 0 --version
