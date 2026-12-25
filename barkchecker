@@ -1,918 +1,470 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Bark Checker — static, line-oriented checks for shell scripts and bundles.
+set -o pipefail
+umask 077
 
-
-# Welcome to source code!
-
-
-# Settings
-PROGRAM_VERSION="1.0.1"
-DB_VERSION="1.0"
-
-# Paths
-CONFIG_DIR="$HOME/.barkchecker"
+PROGRAM_VERSION="1.0.2"
+CONFIG_DIR="${HOME:?HOME is required}/.barkchecker"
 SETTINGS_FILE="$CONFIG_DIR/settings.conf"
 LOG_FILE="$CONFIG_DIR/logs.log"
-DB_DIR="$CONFIG_DIR/db"
-SH_DB="$DB_DIR/sh.db"
-BUNDLE_DB="$DB_DIR/bundle.db"
 QUARANTINE_DIR="$CONFIG_DIR/.quarantine"
-
-# GitHub links
-if [[ -f "$SETTINGS_FILE" ]]; then
-    source "$SETTINGS_FILE"
+PROGRAM_PATH=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 2
+PROGRAM_DIR=${PROGRAM_PATH%/*}
+DB_DIR="$CONFIG_DIR/db"
+DB_VERSION_FILE="$DB_DIR/db_version.txt"
+# A checkout works offline, even before the first installation.
+if [[ -f $PROGRAM_DIR/version.txt && -f $PROGRAM_DIR/db_version.txt && -d $PROGRAM_DIR/db ]]; then
+    DB_DIR="$PROGRAM_DIR/db"
+    DB_VERSION_FILE="$PROGRAM_DIR/db_version.txt"
 fi
 
-set_update_urls() {
-    if [[ "$CHANNEL" == "beta" ]]; then
-        BRANCH="beta"
-    else
-        BRANCH="main"
-    fi
+ui_lang=en
+channel=stable
+welcomed=
+if [[ -f $SETTINGS_FILE ]]; then
+    # Accept the quoted settings written by 1.0.1, without sourcing shell code.
+    while IFS= read -r setting || [[ -n $setting ]]; do
+        case ${setting%$'\r'} in
+            'LANGUAGE="ru"'|LANGUAGE=ru) ui_lang=ru ;;
+            'LANGUAGE="en"'|LANGUAGE=en) ui_lang=en ;;
+            'CHANNEL="beta"'|CHANNEL=beta) channel=beta ;;
+            'CHANNEL="stable"'|CHANNEL=stable) channel=stable ;;
+            'WELCOMED="'*'"') welcomed=${setting#*\"}; welcomed=${welcomed%%\"*} ;;
+        esac
+    done < "$SETTINGS_FILE"
+fi
 
-    PROGRAM_URL="https://raw.githubusercontent.com/sergo-linux/barkchecker/$BRANCH/barkchecker"
-    VERSION_URL="https://raw.githubusercontent.com/sergo-linux/barkchecker/$BRANCH/version.txt"
-
-    SH_DB_URL="https://raw.githubusercontent.com/sergo-linux/barkchecker/$BRANCH/db/sh.db"
-    BUNDLE_DB_URL="https://raw.githubusercontent.com/sergo-linux/barkchecker/$BRANCH/db/bundle.db"
-    DB_VERSION_URL="https://raw.githubusercontent.com/sergo-linux/barkchecker/$BRANCH/db_version.txt"
-}
-set_update_urls
-
-# Reset font
-RESET='\033[0m'
-
-# Style
-BOLD='\033[1m'
-DIM='\033[2m'
-UNDERLINE='\033[4m'
-BLINK='\033[5m'
-INVERSE='\033[7m'
-HIDDEN='\033[8m'
-
-# Normal colors
-BLACK='\033[0;30m'
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-MAGENTA='\033[0;35m'
-CYAN='\033[0;36m'
-WHITE='\033[0;37m'
-
-# Bright colors
-BRIGHT_BLACK='\033[0;90m'
-BRIGHT_RED='\033[0;91m'
-BRIGHT_GREEN='\033[0;92m'
-BRIGHT_YELLOW='\033[0;93m'
-BRIGHT_BLUE='\033[0;94m'
-BRIGHT_MAGENTA='\033[0;95m'
-BRIGHT_CYAN='\033[0;96m'
-BRIGHT_WHITE='\033[0;97m'
-
-# BG color
-BG_BLACK='\033[40m'
-BG_RED='\033[41m'
-BG_GREEN='\033[42m'
-BG_YELLOW='\033[43m'
-BG_BLUE='\033[44m'
-BG_MAGENTA='\033[45m'
-BG_CYAN='\033[46m'
-BG_WHITE='\033[47m'
-
-# Bright BG
-BG_BRIGHT_BLACK='\033[100m'
-BG_BRIGHT_RED='\033[101m'
-BG_BRIGHT_GREEN='\033[102m'
-BG_BRIGHT_YELLOW='\033[103m'
-BG_BRIGHT_BLUE='\033[104m'
-BG_BRIGHT_MAGENTA='\033[105m'
-BG_BRIGHT_CYAN='\033[106m'
-BG_BRIGHT_WHITE='\033[107m'
-
-# Bold + Color
-BLACK_BOLD='\033[1;30m'
-RED_BOLD='\033[1;31m'
-GREEN_BOLD='\033[1;32m'
-YELLOW_BOLD='\033[1;33m'
-BLUE_BOLD='\033[1;34m'
-MAGENTA_BOLD='\033[1;35m'
-CYAN_BOLD='\033[1;36m'
-WHITE_BOLD='\033[1;37m'
-
-# Language word list
-
-declare -A MSG_EN # English word list
-MSG_EN[welcome]="Welcome to ${YELLOW_BOLD}Bark Checker${RESET}!"
-MSG_EN[no_files]="${RED_BOLD}No files detected${RESET}"
-MSG_EN[check_file]="${WHITE_BOLD}Checking file...${RESET}"
-MSG_EN[critical]="${RED_BOLD}[CRITICAL]${RESET}"
-MSG_EN[warning]="${YELLOW_BOLD}[WARNING]${RESET}"
-MSG_EN[ok]="${GREEN_BOLD}[OK]${RESET}"
-
-declare -A MSG_RU # Russian word list
-MSG_RU[welcome]="Добро пожаловать в ${YELLOW_BOLD}Bark Checker${RESET}!"
-MSG_RU[no_files]="${RED_BOLD}Файлы не обнаружены${RESET}"
-MSG_RU[check_file]="${WHITE_BOLD}Проверка файла...${RESET}"
-MSG_RU[critical]="${RED_BOLD}[КРИТИЧНО]${RESET}"
-MSG_RU[warning]="${YELLOW_BOLD}[ПРЕДУПРЕЖДЕНИЕ]${RESET}"
-MSG_RU[ok]="${GREEN_BOLD}[ОК]${RESET}"
-
-# msg function
-
-msg() {
-    KEY=$1            # word key (eg 'critical')
-    EXTRA_EN=$2       # extra text on English
-    EXTRA_RU=$3       # extra text on Russian
-
-    # If recieved "-", means empty
-    [[ "$EXTRA_EN" == "-" ]] && EXTRA_EN=""
-    [[ "$EXTRA_RU" == "-" ]] && EXTRA_RU=""
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${MSG_RU[$KEY]} ${EXTRA_RU}"
-    else
-        echo -e "${MSG_EN[$KEY]} ${EXTRA_EN}"
-    fi
+# Print a translated string, never interpreting file contents as a format.
+say() {
+    if [[ $ui_lang == ru ]]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
 }
 
-# Save settings function
+fail() {
+    say "Error: $1" "Ошибка: $2" >&2
+    return 2
+}
 
 save_settings() {
-    {
-        echo "LANGUAGE=\"$LANGUAGE\""
-        echo "CHANNEL=\"$CHANNEL\""
-        echo "FIRST_RUN=\"$FIRST_RUN\""
-    } > "$SETTINGS_FILE"
+    local tmp
+    mkdir -p -- "$CONFIG_DIR" || return 2
+    tmp=$(mktemp "$CONFIG_DIR/settings.XXXXXXXX") || return 2
+    if ! printf 'LANGUAGE="%s"\nCHANNEL="%s"\nWELCOMED="%s"\n' \
+            "$ui_lang" "$channel" "$welcomed" > "$tmp" ||
+       ! mv -fT -- "$tmp" "$SETTINGS_FILE"; then
+        rm -f -- "$tmp"
+        return 2
+    fi
 }
 
-# Code goes after this comment
+log_event() {
+    # Keep the result, never the scanned line (which can contain private data).
+    printf '[%(%Y-%m-%d %H:%M:%S)T] %s %q\n' -1 "$1" "$2" >> "$LOG_FILE"
+}
+
+show_news() {
+    say "🎉 Welcome back to Bark Checker $PROGRAM_VERSION! Our first release in over six months is here. Thanks for sticking with us!" \
+        "🎉 Поздравляем с выходом Bark Checker $PROGRAM_VERSION! Мы вернулись спустя больше полугода. Спасибо, что вы с нами!"
+    say "Try barkchecker --all to scan a whole directory, or pass file names directly." \
+        "Попробуйте barkchecker --all для проверки папки или укажите файлы прямо в команде."
+}
 
 show_help() {
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${YELLOW_BOLD}Bark Checker${RESET} — проверка файлов .sh и .bundle"
-        echo -e "Использование: barkchecker [опции]"
-        echo -e "   --help      Показать эту справку"
-        echo -e "   --version   Показать версию утилиты"
-        echo -e "   --dbver     Показать версию базы"
-        echo -e "   --logs      Показать логи"
-        echo -e "   --beta      Установить beta/pre-release версию"
-        echo -e "   --stable    Вернуться на стабильную версию"
-        echo -e "   --lang      Сменить язык"
-        echo -e "   --update    Обновить утилиту и базу"
+    printf 'Bark Checker %s\n' "$PROGRAM_VERSION"
+    if [[ $ui_lang == ru ]]; then
+        cat <<'HELP'
+Использование: barkchecker [--no-input] [--summary] [--] [ФАЙЛ...]
+               barkchecker --all [ПАПКА]
+Без аргументов предлагает выбрать файл в текущей папке.
+  -a, --all        Проверить все поддерживаемые файлы без подпапок
+  -n, --no-input   Отключить вопросы и карантин
+  -s, --summary    Только сводка, без вывода строк и без вопросов
+  --lang [ru|en]   Выбрать язык
+  --whats-new      Показать приветствие релиза
+  --logs           Показать журнал
+  --dbver          Показать версию базы
+  --beta, --stable Выбрать канал для следующего обновления
+  --update         Обновить установленную программу и базу
+  -v, --version    Показать версию программы
+  -h, --help       Показать эту справку
+Код выхода: 0 — без предупреждений, 1 — есть находки, 2 — ошибка.
+HELP
     else
-        echo -e "${YELLOW_BOLD}Bark Checker${RESET} — check .sh and .bundle files"
-        echo -e "Usage: barkchecker [options]"
-        echo -e "   --help      Show this help"
-        echo -e "   --version   Show version"
-        echo -e "   --dbver     Show database version"
-        echo -e "   --logs      Show logs"
-        echo -e "   --beta      Switch to beta channel"
-        echo -e "   --stable    Switch to stable channel"
-        echo -e "   --lang      Change language"
-        echo -e "   --update    Update program and database"
+        cat <<'HELP'
+Usage: barkchecker [--no-input] [--summary] [--] [FILE...]
+       barkchecker --all [DIRECTORY]
+With no arguments, select a file in the current directory.
+  -a, --all        Scan supported files in one directory, non-recursively
+  -n, --no-input   Disable prompts and quarantine
+  -s, --summary    Totals only, no source lines or prompts
+  --lang [ru|en]   Set the language
+  --whats-new      Replay the release greeting
+  --logs           Show the activity log
+  --dbver          Show the database version
+  --beta, --stable Choose a channel for the next update
+  --update         Update the installed program and database
+  -v, --version    Show the program version
+  -h, --help       Show this help
+Exit status: 0 no warnings, 1 warnings or critical findings, 2 error.
+HELP
     fi
 }
 
 change_language() {
-    echo ""
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${CYAN_BOLD}Смена языка${RESET}"
-        echo ""
-        echo "1) Русский"
-        echo "2) English"
-        echo ""
-        read -p "Выбери язык (1-2): " choice
-
-        case "$choice" in
-            1)
-                LANGUAGE="ru"
-                echo -e "${GREEN_BOLD}Язык уже установлен: Русский${RESET}"
-                ;;
-            2)
-                LANGUAGE="en"
-                echo -e "${GREEN_BOLD}Язык успешно изменён: English${RESET}"
-                ;;
-            *)
-                echo -e "${RED_BOLD}Ошибка:${RESET} неверный выбор"
-                exit 1
-                ;;
-        esac
-    else
-        echo -e "${CYAN_BOLD}Language settings${RESET}"
-        echo ""
-        echo "1) Русский"
-        echo "2) English"
-        echo ""
-        read -p "Choose language (1-2): " choice
-
-        case "$choice" in
-            1)
-                LANGUAGE="ru"
-                echo -e "${GREEN_BOLD}Language changed: Russian${RESET}"
-                ;;
-            2)
-                LANGUAGE="en"
-                echo -e "${GREEN_BOLD}Language already set: English${RESET}"
-                ;;
-            *)
-                echo -e "${RED_BOLD}Error:${RESET} invalid choice"
-                exit 1
-                ;;
-        esac
+    local choice=${1:-}
+    if [[ -z $choice ]]; then
+        printf '1) Русский\n2) English\n'
+        read -r -p '> ' choice || return 2
     fi
-
-    save_settings
-    exit 0
-}
-
-confirm_quarantine() {
-    while true; do
-        echo ""
-
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            count=${#CRITICAL_DETAILS[@]}
-            echo -e "${RED_BOLD}Обнаружено критичных паттернов: $count${RESET}"
-
-            read -p "Переместить файл в карантин? (д/н): " answer
-
-            case "$answer" in
-                д|Д)
-                    return 0
-                    ;;
-                н|Н)
-                    return 1
-                    ;;
-                *)
-                    echo -e "${YELLOW_BOLD}Пожалуйста, введите только: д или н${RESET}"
-                    ;;
-            esac
-        else
-            count=${#CRITICAL_DETAILS[@]}
-            echo -e "${RED_BOLD}Critical patterns detected: $count${RESET}"
-
-            read -p "Move file to quarantine? (y/n): " answer
-
-            case "$answer" in
-                y|Y)
-                    return 0
-                    ;;
-                n|N)
-                    return 1
-                    ;;
-                *)
-                    echo -e "${YELLOW_BOLD}Please enter only: y or n${RESET}"
-                    ;;
-            esac
-        fi
-    done
-}
-
-quarantine_file() {
-    local file="$1"
-
-    [[ ! -f "$file" ]] && return
-
-    local base_name
-    base_name="$(basename "$file")"
-
-    local timestamp
-    timestamp="$(date '+%Y%m%d_%H%M%S')"
-
-    local target="$QUARANTINE_DIR/${timestamp}_${base_name}"
-
-    mv "$file" "$target"
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo ""
-        echo -e "${RED_BOLD}Файл перемещён в карантин.${RESET}"
-        echo -e "${WHITE_BOLD}Новый путь:${RESET} $target"
-    else
-        echo ""
-        echo -e "${RED_BOLD}File moved to quarantine.${RESET}"
-        echo -e "${WHITE_BOLD}New path:${RESET} $target"
-    fi
-
-    log_msg "[quarantine] $file -> $target"
-}
-
-show_first_run_welcome() {
-    if [[ "$FIRST_RUN" == "1" ]]; then
-        echo ""
-
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            msg welcome - -
-            echo -e "Это первый запуск программы."
-            echo -e "Bark Checker проверяет ${YELLOW_BOLD}.sh${RESET} и ${YELLOW_BOLD}.bundle${RESET} файлы на опасные или подозрительные паттерны."
-            echo -e "Результаты будут показывать:"
-            echo -e "  ${RED_BOLD}[КРИТИЧНО]${RESET} опасные команды"
-            echo -e "  ${YELLOW_BOLD}[ПРЕДУПРЕЖДЕНИЕ]${RESET} подозрительные действия"
-            echo -e "  ${GREEN_BOLD}[ОК]${RESET} безопасный результат"
-            echo ""
-            read -p "Нажми Enter, чтобы продолжить..."
-        else
-            msg welcome - -
-            echo -e "This is the first launch of the program."
-            echo -e "Bark Checker scans ${YELLOW_BOLD}.sh${RESET} and ${YELLOW_BOLD}.bundle${RESET} files for dangerous or suspicious patterns."
-            echo -e "Results will show:"
-            echo -e "  ${RED_BOLD}[CRITICAL]${RESET} dangerous commands"
-            echo -e "  ${YELLOW_BOLD}[WARNING]${RESET} suspicious actions"
-            echo -e "  ${GREEN_BOLD}[OK]${RESET} safe result"
-            echo ""
-            read -p "Press Enter to continue..."
-        fi
-
-        FIRST_RUN="0"
-        save_settings
-        echo ""
-    fi
-}
-
-# Logs system
-log_msg() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"
-}
-
-# GitHub connection test
-check_github_access() {
-    local test_url="$1"
-
-    if command -v curl >/dev/null 2>&1; then
-        curl -Is "$test_url" >/dev/null 2>&1
-        return $?
-    elif command -v wget >/dev/null 2>&1; then
-        wget --spider -q "$test_url"
-        return $?
-    else
-        return 2
-    fi
-}
-
-# Download update from GitHub
-download_with_progress() {
-    local url="$1"
-    local output="$2"
-
-    if command -v curl >/dev/null 2>&1; then
-        curl -fL# "$url" -o "$output"
-        return $?
-    elif command -v wget >/dev/null 2>&1; then
-        wget --show-progress -q "$url" -O "$output"
-        return $?
-    else
-        return 2
-    fi
-}
-
-get_remote_text() {
-    local url="$1"
-
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" 2>/dev/null
-        return $?
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO- "$url" 2>/dev/null
-        return $?
-    else
-        return 2
-    fi
-}
-
-# Update program
-update_program() {
-    local remote_version
-    local tmp_program="/tmp/barkchecker_update_program"
-    local target_path
-
-    remote_version="$(get_remote_text "$VERSION_URL")"
-
-    if [[ -z "$remote_version" ]]; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} не удалось получить удалённую версию утилиты"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} failed to fetch remote program version"
-        fi
-        return 1
-    fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${WHITE_BOLD}Текущая версия утилиты:${RESET} $PROGRAM_VERSION"
-        echo -e "${WHITE_BOLD}Последняя версия утилиты:${RESET} $remote_version"
-    else
-        echo -e "${WHITE_BOLD}Current program version:${RESET} $PROGRAM_VERSION"
-        echo -e "${WHITE_BOLD}Latest program version:${RESET} $remote_version"
-    fi
-
-    if [[ "$PROGRAM_VERSION" == "$remote_version" ]]; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${GREEN_BOLD}Утилита уже обновлена.${RESET}"
-        else
-            echo -e "${GREEN_BOLD}Program is already up to date.${RESET}"
-        fi
-        return 0
-    fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${CYAN_BOLD}Скачивание новой версии утилиты...${RESET}"
-    else
-        echo -e "${CYAN_BOLD}Downloading new program version...${RESET}"
-    fi
-
-    if ! download_with_progress "$PROGRAM_URL" "$tmp_program"; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} не удалось скачать утилиту"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} failed to download program"
-        fi
-        return 1
-    fi
-
-    chmod +x "$tmp_program"
-    target_path="$(command -v barkchecker 2>/dev/null)"
-
-    if [[ -z "$target_path" ]]; then
-        target_path="/usr/local/bin/barkchecker"
-    fi
-
-    if [[ "$target_path" == "$HOME/"* ]]; then
-        mv "$tmp_program" "$target_path"
-    else
-        sudo mv "$tmp_program" "$target_path" || return 1
-        sudo chmod +x "$target_path" || return 1
-    fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${GREEN_BOLD}Утилита обновлена до версии $remote_version.${RESET}"
-    else
-        echo -e "${GREEN_BOLD}Program updated to version $remote_version.${RESET}"
-    fi
-
-    log_msg "[update] program updated to $remote_version"
-    return 0
-}
-
-# Update DB
-update_database() {
-    local remote_db_version
-    local tmp_sh_db="/tmp/barkchecker_update_sh.db"
-    local tmp_bundle_db="/tmp/barkchecker_update_bundle.db"
-
-    remote_db_version="$(get_remote_text "$DB_VERSION_URL")"
-
-    if [[ -z "$remote_db_version" ]]; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} не удалось получить удалённую версию базы"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} failed to fetch remote database version"
-        fi
-        return 1
-    fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${WHITE_BOLD}Текущая версия базы:${RESET} $DB_VERSION"
-        echo -e "${WHITE_BOLD}Последняя версия базы:${RESET} $remote_db_version"
-    else
-        echo -e "${WHITE_BOLD}Current database version:${RESET} $DB_VERSION"
-        echo -e "${WHITE_BOLD}Latest database version:${RESET} $remote_db_version"
-    fi
-
-    if [[ "$DB_VERSION" == "$remote_db_version" ]]; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${GREEN_BOLD}База уже обновлена.${RESET}"
-        else
-            echo -e "${GREEN_BOLD}Database is already up to date.${RESET}"
-        fi
-        return 0
-    fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${CYAN_BOLD}Скачивание новой базы sh.db...${RESET}"
-    else
-        echo -e "${CYAN_BOLD}Downloading new sh.db...${RESET}"
-    fi
-
-    if ! download_with_progress "$SH_DB_URL" "$tmp_sh_db"; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} не удалось скачать sh.db"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} failed to download sh.db"
-        fi
-        return 1
-    fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${CYAN_BOLD}Скачивание новой базы bundle.db...${RESET}"
-    else
-        echo -e "${CYAN_BOLD}Downloading new bundle.db...${RESET}"
-    fi
-
-    if ! download_with_progress "$BUNDLE_DB_URL" "$tmp_bundle_db"; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} не удалось скачать bundle.db"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} failed to download bundle.db"
-        fi
-        return 1
-    fi
-
-    mv "$tmp_sh_db" "$SH_DB" || return 1
-    mv "$tmp_bundle_db" "$BUNDLE_DB" || return 1
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${GREEN_BOLD}База обновлена до версии $remote_db_version.${RESET}"
-    else
-        echo -e "${GREEN_BOLD}Database updated to version $remote_db_version.${RESET}"
-    fi
-
-    log_msg "[update] database updated to $remote_db_version"
-    DB_VERSION="$remote_db_version"
-    return 0
-}
-
-# UPDATER!!!
-update_all() {
-    set_update_urls
-    local update_failed=0
-
-    echo ""
-
-# fallback if beta empty or unavalible
-if ! check_github_access "$VERSION_URL"; then
-    if [[ "$CHANNEL" == "beta" ]]; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${YELLOW_BOLD}Beta канал пока пуст или недоступен, переключаемся на stable...${RESET}"
-        else
-            echo -e "${YELLOW_BOLD}Beta channel unavailable, falling back to stable...${RESET}"
-        fi
-
-        CHANNEL="stable"
-        save_settings
-        set_update_urls
-
-        # re-check for stable
-        if ! check_github_access "$VERSION_URL"; then
-            if [[ "$LANGUAGE" == "ru" ]]; then
-                echo -e "${RED_BOLD}Ошибка:${RESET} даже stable недоступен"
-            else
-                echo -e "${RED_BOLD}Error:${RESET} even stable is unavailable"
-            fi
-            return 1
-        fi
-    else
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} нет доступа к обновлениям"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} cannot access updates"
-        fi
-        return 1
-    fi
-fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${CYAN_BOLD}Проверка обновлений...${RESET}"
-    else
-        echo -e "${CYAN_BOLD}Checking for updates...${RESET}"
-    fi
-
-    echo ""
-    update_program || update_failed=1
-
-    echo ""
-    update_database || update_failed=1
-
-    echo ""
-    if [[ $update_failed -eq 0 ]]; then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${GREEN_BOLD}Обновление завершено.${RESET}"
-        else
-            echo -e "${GREEN_BOLD}Update complete.${RESET}"
-        fi
-    else
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${YELLOW_BOLD}Обновление завершено с ошибками.${RESET}"
-        else
-            echo -e "${YELLOW_BOLD}Update finished with errors.${RESET}"
-        fi
-    fi
-}
-
-# Argument flags
-SHOW_HELP=0
-SHOW_VERSION=0
-SHOW_DBVER=0
-SHOW_LOGS=0
-SET_BETA=0
-SET_STABLE=0
-CRITICAL_FOUND=0
-CRITICAL_DETAILS=()
-SET_UPDATE=0
-
-# Argument handler
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --help)
-            SHOW_HELP=1
-            shift
-            ;;
-        --version)
-            SHOW_VERSION=1
-            shift
-            ;;
-        --dbver)
-            SHOW_DBVER=1
-            shift
-            ;;
-        --logs)
-            SHOW_LOGS=1
-            shift
-            ;;
-        --beta)
-            SET_BETA=1
-            shift
-            ;;
-        --stable)
-            SET_STABLE=1
-            shift
-            ;;
-        --update)
-            SET_UPDATE=1
-            shift
-            ;;
-        --lang|--language)
-            change_language
-            ;;
-        *)
-            if [[ "$LANGUAGE" == "ru" ]]; then
-                echo -e "${RED_BOLD}Ошибка:${RESET} неизвестный аргумент: $1"
-            else
-                echo -e "${RED_BOLD}Error:${RESET} unknown option: $1"
-            fi
-            exit 1
-            ;;
+    case $choice in
+        ru|1) ui_lang=ru ;;
+        en|2) ui_lang=en ;;
+        *) fail 'Choose ru or en.' 'Выберите ru или en.'; return 2 ;;
     esac
-done
-
-
-
-# Run actions
-if [[ $SHOW_HELP -eq 1 ]]; then
-    show_help
-    exit 0
-fi
-
-if [[ $SET_UPDATE -eq 1 ]]; then
-    update_all
-    exit 0
-fi
-
-if [[ $SHOW_VERSION -eq 1 ]]; then
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${YELLOW_BOLD}Bark Checker${RESET} версия: ${WHITE_BOLD}${PROGRAM_VERSION}${RESET}"
-    else
-        echo -e "${YELLOW_BOLD}Bark Checker${RESET} version: ${WHITE_BOLD}${PROGRAM_VERSION}${RESET}"
-    fi
-    exit 0
-fi
-
-if [[ $SHOW_DBVER -eq 1 ]]; then
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${YELLOW_BOLD}Версия базы данных:${RESET} ${WHITE_BOLD}${DB_VERSION}${RESET}"
-    else
-        echo -e "${YELLOW_BOLD}Database version:${RESET} ${WHITE_BOLD}${DB_VERSION}${RESET}"
-    fi
-    exit 0
-fi
-
-if [[ $SHOW_LOGS -eq 1 ]]; then
-    if [[ -f "$LOG_FILE" ]]; then
-        cat "$LOG_FILE"
-    else
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${YELLOW_BOLD}Логи пока не найдены${RESET}"
-        else
-            echo -e "${YELLOW_BOLD}No logs found yet${RESET}"
-        fi
-    fi
-    exit 0
-fi
-
-if [[ $SET_BETA -eq 1 ]]; then
-    CHANNEL="beta"
-    msg ok "Beta channel enabled" "Beta канал включён"
-    save_settings
-    exit 0
-fi
-
-if [[ $SET_STABLE -eq 1 ]]; then
-    CHANNEL="stable"
-    msg ok "Stable channel enabled" "Стабильный канал включён"
-    save_settings
-    exit 0
-fi
-
-select_target_file() {
-    FILES=()
-
-for f in *; do
-    [[ ! -f "$f" ]] && continue
-
-    # if .sh or .bundle
-    if [[ "$f" == *.sh || "$f" == *.bundle ]]; then
-        FILES+=("$f")
-        continue
-    fi
-
-    # if without .sh, but this is shell-script
-    if head -n 1 "$f" | grep -qE '^#!.*(bash|sh)'; then
-        FILES+=("$f")
-    fi
-done
-
-    if [[ ${#FILES[@]} -eq 0 ]]; then
-        msg no_files - -
-        exit 1
-    fi
-
-    if [[ ${#FILES[@]} -eq 1 ]]; then
-        TARGET_FILE="${FILES[0]}"
-        return
-    fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${CYAN_BOLD}Найдено несколько файлов:${RESET}"
-    else
-        echo -e "${CYAN_BOLD}Multiple files found:${RESET}"
-    fi
-
-    for i in "${!FILES[@]}"; do
-        echo "$((i+1))) ${FILES[$i]}"
-    done
-
-    echo ""
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        read -p "Выбери файл: " FILE_CHOICE
-    else
-        read -p "Choose a file: " FILE_CHOICE
-    fi
-
-    if ! [[ "$FILE_CHOICE" =~ ^[0-9]+$ ]] || (( FILE_CHOICE < 1 || FILE_CHOICE > ${#FILES[@]} )); then
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} неверный выбор файла"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} invalid file choice"
-        fi
-        exit 1
-    fi
-
-    TARGET_FILE="${FILES[$((FILE_CHOICE-1))]}"
+    save_settings || return 2
+    say 'Language set to English.' 'Выбран русский язык.'
 }
 
-# The most important part, scanner!
+db_version() {
+    local version=1.0  # Legacy installations did not store this separately.
+    [[ -s $DB_DIR/sh.db && -s $DB_DIR/bundle.db ]] || return 2
+    if [[ -f $DB_VERSION_FILE ]]; then version=$(<"$DB_VERSION_FILE"); fi
+    [[ $version =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 2
+    printf '%s\n' "$version"
+}
+
+# One private workspace per invocation. No shared filenames between scans.
+workdir=
+cleanup() {
+    if [[ -n $workdir ]]; then rm -rf -- "$workdir"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+make_workspace() {
+    workdir=$(mktemp -d "${TMPDIR:-/tmp}/barkchecker.XXXXXXXX") || return 2
+}
+
+fetch() {
+    local url="https://raw.githubusercontent.com/p33ling/barkchecker/$branch/$1"
+    if command -v curl >/dev/null; then
+        curl -fsSL --connect-timeout 10 --max-time 60 --proto '=https' -o "$2" "$url" || return 2
+    elif command -v wget >/dev/null; then
+        wget -q --https-only --timeout=30 --tries=2 -O "$2" "$url" || return 2
+    else
+        fail 'Install curl or wget.' 'Установите curl или wget.'
+        return 2
+    fi
+    [[ -s $2 ]]
+}
+
+update_all() {
+    local branch=main version dbver update_program=0 update_db=0
+    local -a elevate=()
+    case $PROGRAM_PATH in
+        "$HOME/.local/bin/barkchecker") ;;
+        /usr/local/bin/barkchecker) if (( EUID != 0 )); then elevate=(sudo); fi ;;
+        *) fail 'Update the source checkout with git pull.' 'Для обновления исходников используйте git pull.'; return 2 ;;
+    esac
+    make_workspace || return 2
+    if [[ $channel == beta ]]; then branch=beta; fi
+    if ! fetch version.txt "$workdir/version"; then
+        [[ $branch == beta ]] || return 2
+        say 'Beta unavailable. Trying stable.' 'Канал beta недоступен. Пробуем stable.'
+        branch=main
+        fetch version.txt "$workdir/version" || return 2
+    fi
+    fetch db_version.txt "$workdir/db_version.txt" || return 2
+    version=$(<"$workdir/version")
+    dbver=$(<"$workdir/db_version.txt")
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ && $dbver =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 2
+
+    if [[ $version != "$PROGRAM_VERSION" ]]; then
+        fetch barkchecker "$workdir/barkchecker" &&
+            grep -Fxq "PROGRAM_VERSION=\"$version\"" "$workdir/barkchecker" &&
+            bash -n "$workdir/barkchecker" || return 2
+        update_program=1
+    fi
+    if [[ $dbver != "$(db_version)" ]]; then
+        fetch db/sh.db "$workdir/sh.db" && fetch db/bundle.db "$workdir/bundle.db" || return 2
+        validate_db "$workdir/sh.db" && validate_db "$workdir/bundle.db" || return 2
+        update_db=1
+    fi
+
+    mkdir -p -- "$CONFIG_DIR/db" || return 2
+    if (( update_db )); then
+        install -m 600 -- "$workdir/sh.db" "$workdir/bundle.db" "$CONFIG_DIR/db/" &&
+            install -m 600 -- "$workdir/db_version.txt" "$CONFIG_DIR/db/" || return 2
+    fi
+    if (( update_program )); then
+        "${elevate[@]}" install -m 755 -T -- "$workdir/barkchecker" "$PROGRAM_PATH" || return 2
+    fi
+    if [[ $channel == beta && $branch == main ]]; then
+        channel=stable
+        save_settings || return 2
+    fi
+    say "Up to date. Bark Checker $version, database $dbver." "Установлены Bark Checker $version и база $dbver."
+    log_event "[update] $version db=$dbver" "$channel"
+}
+
+validate_db() {
+    awk -F '|' 'NF < 3 || $1 !~ /^(critical|warning|info)$/ || !$2 || !length($3) {exit 1}
+                END {if (!NR) exit 1}' "$1"
+}
+
+# Load the literal rules once and process the input in line order. Counts go
+# to a separate file so a failed strings/awk pipeline never reports a clean scan.
 scan_with_db() {
-    local target_file="$1"
-    local database_file="$2"
-    local scan_source="$3"
-    local found_any=0
-    local result_file="/tmp/barkchecker_matches.txt"
+    BC_COUNTS="$workdir/counts" awk -v lang="$ui_lang" -v brief="$summary" -v color="$color" '
+    function label(en, ru) { return lang == "ru" ? ru : en }
+    function printable(text) {
+        gsub(/[[:cntrl:]]/, "?", text)
+        return text
+    }
+    function report(level, category, pattern,    tag, code, text) {
+        hits[level]++
+        if (brief) return
+        if (level == "critical") {
+            tag = label("CRITICAL", "КРИТИЧНО")
+            code = 31
+        } else if (level == "warning") {
+            tag = label("WARNING", "ПРЕДУПРЕЖДЕНИЕ")
+            code = 33
+        } else {
+            tag = label("INFO", "ИНФО")
+            code = 36
+        }
+        if (color) tag = sprintf("\033[1;%dm%s\033[0m", code, tag)
+        printf "[%s] %s %d · %s · %s\n", tag, label("Line", "Строка"), FNR, printable(category), printable(pattern)
+        if (shown != FNR) {
+            text = substr($0, 1, 240)
+            printf "  %s%s\n", printable(text), (length($0) > 240 ? "…" : "")
+            shown = FNR
+        }
+    }
+    # A shorter command name inside another word is not a second match.
+    function matches(text, pattern,    pos, before, after) {
+        while ((pos = index(text, pattern)) > 0) {
+            before = pos == 1 ? "" : substr(text, pos-1, 1)
+            after = substr(text, pos+length(pattern), 1)
+            if (before !~ /[[:alnum:]_]/ &&
+                (pattern !~ /[[:alnum:]_]$/ || after !~ /[[:alnum:]_]/)) return 1
+            text = substr(text, pos+length(pattern))
+        }
+        return 0
+    }
+    FILENAME == ARGV[1] {
+        sub(/\r$/, "")
+        if ($0 !~ /^(critical|warning|info)\|[^|]+\|.+$/) { invalid=1; exit 2 }
+        split($0, fields, /\|/)
+        level[++rules] = fields[1]
+        category[rules] = fields[2]
+        pattern[rules] = substr($0, length(fields[1])+length(fields[2])+3)
+        next
+    }
+    {
+        sub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*#/ && $0 !~ /^#!/) next
+        for (i=1; i<=rules; i++)
+            if (matches($0, pattern[i])) report(level[i], category[i], pattern[i])
 
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "${WHITE_BOLD}Файл:${RESET} $target_file"
-    else
-        echo -e "${WHITE_BOLD}File:${RESET} $target_file"
+        # Once per input line, independent of the number of matching rules.
+        if ($0 ~ /(^|[^[:alnum:]_])(curl|wget)[[:space:]][^|;]*\|[[:space:]]*(sudo[[:space:]]+)?(\/(usr\/)?bin\/)?(ba|da|z)?sh([[:space:];&|)]|$)/)
+            report("critical", "execution", label("download piped to shell", "загрузка передана в оболочку"))
+    }
+    END {
+        if (invalid || !rules) exit 2
+        print hits["critical"]+0, hits["warning"]+0, hits["info"]+0 > ENVIRON["BC_COUNTS"]
+    }' "$1" -
+}
+
+file_type() {
+    local first=
+    [[ -f $1 && ! -L $1 ]] || return 1
+    case $1 in
+        *.sh) type='sh' ;;
+        *.bundle) type=bundle ;;
+        *)
+            [[ -r $1 ]] || return 1
+            IFS= read -r -n 256 first < "$1" || :
+            [[ $first =~ ^\#\![[:space:]]*(([^[:space:]]*/)?env[[:space:]]+(-S[[:space:]]+)?)?([^[:space:]]*/)?(ba|da|k|z)?sh([[:space:]]|$) ]] || return 1
+            type='sh' ;;
+    esac
+}
+
+choose_files() {
+    local folder=$1 path n choice
+    if [[ ! -d $folder || ! -r $folder || ! -x $folder ]]; then
+        fail 'Cannot read directory.' 'Не удалось прочитать папку.'
+        return 2
     fi
-
-    msg check_file "$target_file" "$target_file"
-    echo ""
-
-    while IFS='|' read -r level category pattern; do
-        [[ -z "$pattern" ]] && continue
-
-        grep -nF "$pattern" "$scan_source" > "$result_file" 2>/dev/null
-
-        if [[ -s "$result_file" ]]; then
-            found_any=1
-
-            while IFS= read -r match_line; do
-                line_number="${match_line%%:*}"
-                line_content="${match_line#*:}"
-
-                case "$level" in
-                    critical)
-                        CRITICAL_FOUND=1
-                        CRITICAL_DETAILS+=("$category|$pattern|$line_number|$line_content")
-                        msg critical "Forbidden pattern detected" "Обнаружен запрещённый паттерн"
-                         ;;
-                    warning)
-                        msg warning "Suspicious pattern detected" "Обнаружен подозрительный паттерн"
-                        ;;
-                    info)
-                        msg ok "Informational pattern detected" "Обнаружен информационный паттерн"
-                        ;;
-                    *)
-                        msg warning "Pattern detected" "Обнаружен паттерн"
-                        ;;
-                esac
-
-                if [[ "$LANGUAGE" == "ru" ]]; then
-                    echo -e "  ${WHITE_BOLD}Категория:${RESET} $category"
-                    echo -e "  ${WHITE_BOLD}Паттерн:${RESET} $pattern"
-                    echo -e "  ${WHITE_BOLD}Строка:${RESET} $line_number"
-                    echo -e "  ${WHITE_BOLD}Содержимое:${RESET} $line_content"
-                else
-                    echo -e "  ${WHITE_BOLD}Category:${RESET} $category"
-                    echo -e "  ${WHITE_BOLD}Pattern:${RESET} $pattern"
-                    echo -e "  ${WHITE_BOLD}Line:${RESET} $line_number"
-                    echo -e "  ${WHITE_BOLD}Content:${RESET} $line_content"
-                fi
-
-# --- ADDITIONAL CHECK curl/wget ---
-if [[ "$pattern" == "curl" || "$pattern" == "wget" ]]; then
-    url=$(echo "$line_content" | grep -oE 'https?://[^ ]+')
-
-    if [[ -z "$url" ]]; then
-        url="$line_content"
+    shopt -s nullglob dotglob
+    for path in "$folder"/*; do
+        if file_type "$path"; then files+=("$path"); fi
+    done
+    shopt -u nullglob dotglob
+    if (( ! ${#files[@]} )); then
+        fail 'No supported files found.' 'Подходящих файлов не найдено.'
+        return 2
     fi
-
-    if [[ "$LANGUAGE" == "ru" ]]; then
-        echo -e "  ${CYAN_BOLD}Загрузка:${RESET} $url"
-    else
-        echo -e "  ${CYAN_BOLD}Download:${RESET} $url"
-    fi
-fi
-
-# --- REALLY DANGEROUS: curl | bash ---
-if [[ "$line_content" == *"curl"* && "$line_content" == *"| bash"* ]]; then
-    CRITICAL_FOUND=1
-    CRITICAL_DETAILS+=("execution|curl | bash|$line_number|$line_content")
-    msg critical "Pipe execution detected" "Обнаружено выполнение через pipe (curl | bash)"
-fi
-
-                log_msg "[$level][$category] $pattern | line $line_number | $line_content"
-                echo ""
-            done < "$result_file"
+    if (( ! all && ${#files[@]} > 1 )); then
+        if (( ! interactive )); then
+            fail 'Specify a file or use --all.' 'Укажите файл или используйте --all.'
+            return 2
         fi
-    done < "$database_file"
-
-    rm -f "$result_file"
-
-    if [[ $found_any -eq 0 ]]; then
-        msg ok "No suspicious patterns detected" "Подозрительные паттерны не обнаружены"
-        log_msg "[ok] No suspicious patterns in $target_file"
+        say 'Choose a file (0 for all):' 'Выберите файл (0 — все):'
+        for n in "${!files[@]}"; do printf '%d) %q\n' "$((n+1))" "${files[n]}"; done
+        read -r -p '> ' choice || return 2
+        if [[ $choice == 0 ]]; then
+            all=1
+        elif [[ $choice =~ ^[1-9][0-9]{0,8}$ ]] && (( choice <= ${#files[@]} )); then
+            files=("${files[choice-1]}")
+        else
+            fail 'Invalid selection.' 'Неверный номер файла.'
+            return 2
+        fi
     fi
 }
 
-scan_sh_file() {
-    [[ ! -f "$SH_DB" ]] && {
-        msg critical "sh.db not found" "Файл sh.db не найден"
-        exit 1
-    }
-    local file="$1"
-    scan_with_db "$file" "$SH_DB" "$file"
+quarantine() {
+    local file=$1 count=$2 prompt answer slot
+    prompt=$(say "$count critical. Move this file to quarantine? [y/N] " \
+                 "Критических совпадений: $count. Переместить файл в карантин? [д/Н] ")
+    read -r -p "$prompt" answer || return 0
+    case $answer in
+        y|Y|д|Д) ;;
+        *) return 0 ;;
+    esac
+    mkdir -p -- "$QUARANTINE_DIR" || return 2
+    slot=$(mktemp -d "$QUARANTINE_DIR/item.XXXXXXXX") || return 2
+    if [[ ! -f $file || -L $file ]] || ! mv -- "$file" "$slot/"; then
+        rmdir -- "$slot"
+        fail 'Could not move file to quarantine.' 'Не удалось переместить файл в карантин.'
+        return 2
+    fi
+    say 'Moved to quarantine:' 'Файл перемещён в карантин:'
+    printf '  %q\n' "$slot/${file##*/}"
+    log_event "[quarantine] ${slot##*/}" "$file"
 }
 
-scan_bundle_file() {
-    [[ ! -f "$BUNDLE_DB" ]] && {
-        msg critical "bundle.db not found" "Файл bundle.db не найден"
-        exit 1
-    }
-    local file="$1"
-    local extracted="/tmp/barkchecker_bundle_strings.txt"
-
-    strings "$file" > "$extracted" 2>/dev/null
-    scan_with_db "$file" "$BUNDLE_DB" "$extracted"
-    rm -f "$extracted"
+scan_file() {
+    local file=$1 type db critical warning info
+    if [[ ! -r $file ]] || ! file_type "$file"; then
+        say 'Unreadable or unsupported file:' 'Файл недоступен или не поддерживается:' >&2
+        printf '  %q\n' "$file" >&2
+        return 2
+    fi
+    db="$DB_DIR/$type.db"
+    if [[ ! -s $db || ! -r $db ]]; then
+        fail "Missing or empty database: $type.db" "База отсутствует или пуста: $type.db"
+        return 2
+    fi
+    if (( ! summary )); then printf '\n▸ %q\n' "$file"; fi
+    if [[ $type == bundle ]]; then
+        if ! command -v strings >/dev/null; then
+            fail 'Install binutils to scan .bundle files.' 'Установите binutils для проверки .bundle.'
+            return 2
+        fi
+        if ! strings -a < "$file" | scan_with_db "$db"; then
+            fail 'Bundle scan failed.' 'Не удалось проверить .bundle.'
+            return 2
+        fi
+    elif ! scan_with_db "$db" < "$file"; then
+        fail 'Script scan failed.' 'Не удалось проверить скрипт.'
+        return 2
+    fi
+    read -r critical warning info < "$workdir/counts" || return 2
+    (( scanned+=1, total_critical+=critical, total_warning+=warning, total_info+=info ))
+    if (( ! summary && ! critical && ! warning )); then
+        say '[OK] No warning or critical matches.' '[ОК] Предупреждений и критических совпадений нет.'
+    fi
+    log_event "[scan] critical=$critical warning=$warning info=$info" "$file" || return 2
+    if (( critical && interactive && ! all && ${#files[@]} == 1 )); then
+        quarantine "$file" "$critical" || return 2
+    fi
+    return 0
 }
 
 run_scan() {
-    select_target_file
-    CRITICAL_FOUND=0
-    CRITICAL_DETAILS=()
-
-    if [[ "$TARGET_FILE" == *.bundle ]]; then
-        scan_bundle_file "$TARGET_FILE"
-    elif [[ "$TARGET_FILE" == *.sh ]] || head -n 1 "$TARGET_FILE" | grep -qE '^#!.*(bash|sh)'; then
-        scan_sh_file "$TARGET_FILE"
-    else
-        if [[ "$LANGUAGE" == "ru" ]]; then
-            echo -e "${RED_BOLD}Ошибка:${RESET} неподдерживаемый тип файла"
-        else
-            echo -e "${RED_BOLD}Error:${RESET} unsupported file type"
-        fi
-        exit 1
+    local scanned=0 total_critical=0 total_warning=0 total_info=0 errors=0
+    local interactive=0 color=0 file
+    if [[ -t 0 && -t 1 ]] && (( ! no_input )); then interactive=1; fi
+    if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then color=1; fi
+    mkdir -p -- "$CONFIG_DIR" || return 2
+    if (( interactive )) && [[ $welcomed != "$PROGRAM_VERSION" ]]; then
+        show_news
+        welcomed=$PROGRAM_VERSION
+        save_settings || return 2
     fi
-
-    if [[ $CRITICAL_FOUND -eq 1 ]]; then
-        if confirm_quarantine; then
-            quarantine_file "$TARGET_FILE"
-        else
-            if [[ "$LANGUAGE" == "ru" ]]; then
-                echo -e "${YELLOW_BOLD}Файл оставлен на месте.${RESET}"
-            else
-                echo -e "${YELLOW_BOLD}File left in place.${RESET}"
-            fi
+    if (( all )); then
+        if (( ${#files[@]} > 1 )); then
+            fail 'Use --all with one directory.' 'Для --all укажите одну папку.'
+            return 2
         fi
+        local folder=${files[0]:-.}
+        files=()
+        choose_files "$folder" || return 2
+    elif (( ! ${#files[@]} )); then
+        choose_files . || return 2
     fi
+    make_workspace || return 2
+    for file in "${files[@]}"; do
+        scan_file "$file" || (( errors+=1 ))
+    done
+    say "Files: $scanned | Critical: $total_critical | Warnings: $total_warning | Info: $total_info | Errors: $errors" \
+        "Файлов: $scanned | Критических: $total_critical | Предупреждений: $total_warning | Инфо: $total_info | Ошибок: $errors"
+    if (( errors )); then return 2; fi
+    if (( total_critical || total_warning )); then return 1; fi
+    return 0
 }
 
-show_first_run_welcome
-run_scan
+main() {
+    local all=0 no_input=0 summary=0 action='' version=''
+    local -a files=()
+    while (( $# )); do
+        case $1 in
+            -a|--all) all=1 ;;
+            -n|--no-input|--non-interactive) no_input=1 ;;
+            -s|--summary) summary=1; no_input=1 ;;
+            --) shift; files+=("$@"); break ;;
+            -h|--help|-v|--version|--dbver|--logs|--lang|--language|--stable|--beta|--update|--whats-new)
+                [[ -z $action ]] || { show_help >&2; return 2; }
+                action=$1 ;;
+            -*) say 'Unknown option:' 'Неизвестный параметр:' >&2; printf '  %q\n' "$1" >&2; return 2 ;;
+            *) files+=("$1") ;;
+        esac
+        shift
+    done
+
+    if [[ -n $action ]]; then
+        if (( all || no_input || ${#files[@]} > 1 )) ||
+           [[ ${#files[@]} == 1 && $action != --lang && $action != --language ]]; then
+            show_help >&2
+            return 2
+        fi
+    fi
+    case $action in
+        -h|--help) show_help ;;
+        -v|--version) printf 'Bark Checker %s\n' "$PROGRAM_VERSION" ;;
+        --whats-new) show_news ;;
+        --dbver)
+            version=$(db_version) || { fail 'Database unavailable.' 'База недоступна.'; return 2; }
+            say "Database version: $version" "Версия базы: $version" ;;
+        --logs)
+            if [[ -f $LOG_FILE ]]; then
+                awk '{gsub(/[[:cntrl:]]/, "?"); print}' "$LOG_FILE"
+            else
+                say 'No logs yet.' 'Журнал пока пуст.'
+            fi ;;
+        --lang|--language) change_language "${files[0]:-}" ;;
+        --stable|--beta)
+            channel=${action#--}
+            save_settings || return 2
+            say "Update channel: $channel" "Канал обновлений: $channel" ;;
+        --update) update_all || fail 'Update failed.' 'Обновление не удалось.' ;;
+        '') run_scan ;;
+    esac
+}
+
+main "$@"
